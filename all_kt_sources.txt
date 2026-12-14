@@ -1,0 +1,1836 @@
+[App.kt]
+package com.greatdaev.ytchromecaster
+
+import android.app.Application
+import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.localization.Localization
+import java.util.concurrent.TimeUnit
+
+class App : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        NewPipe.init(OkHttpDownloader(), Localization("ko", "KR"))
+    }
+
+    class OkHttpDownloader : Downloader() {
+        private val client = OkHttpClient.Builder()
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        override fun execute(request: Request): Response {
+            val builder = okhttp3.Request.Builder()
+                .url(request.url())
+                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+            request.headers().forEach { (key, values) ->
+                values.forEach { value -> builder.addHeader(key, value) }
+            }
+
+            val body = request.dataToSend()?.toRequestBody()
+            when (request.httpMethod()) {
+                "POST" -> builder.post(body ?: ByteArray(0).toRequestBody())
+                "HEAD" -> builder.head()
+                else -> builder.get()
+            }
+
+            val response = client.newCall(builder.build()).execute()
+            val responseBody = response.body?.string() ?: ""
+            return Response(
+                response.code,
+                response.message,
+                response.headers.toMultimap(),
+                responseBody,
+                response.request.url.toString()
+            )
+        }
+    }
+}
+
+
+[CastMediaService.kt]
+package com.greatdaev.ytchromecaster
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
+import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
+import androidx.core.app.NotificationCompat
+import androidx.media.app.NotificationCompat.MediaStyle
+import androidx.media.session.MediaButtonReceiver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class CastMediaService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "yt_chromecast_playback_channel"
+        const val NOTIFICATION_ID = 2336
+        const val ACTION_PLAY = "com.greatdaev.ytchromecaster.ACTION_PLAY"
+        const val ACTION_PAUSE = "com.greatdaev.ytchromecaster.ACTION_PAUSE"
+        const val ACTION_DISCONNECT = "com.greatdaev.ytchromecaster.ACTION_DISCONNECT"
+    }
+
+    inner class LocalBinder : Binder() {
+        fun getService(): CastMediaService = this@CastMediaService
+    }
+
+    private val binder = LocalBinder()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    lateinit var dialDiscovery: DialDiscovery
+        private set
+    val loungeClient = YouTubeLoungeClient()
+
+    private lateinit var mediaSession: MediaSessionCompat
+    private var stateObserverJob: Job? = null
+
+    private val _connectedDevice = MutableStateFlow<DialDevice?>(null)
+    val connectedDevice: StateFlow<DialDevice?> = _connectedDevice.asStateFlow()
+
+    private var currentVideoTitle: String = "YouTube TV 캐스팅 중"
+
+    override fun onCreate() {
+        super.onCreate()
+        dialDiscovery = DialDiscovery(this)
+        createNotificationChannel()
+        initMediaSession()
+        observeLoungeState()
+    }
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_PLAY -> serviceScope.launch { loungeClient.play() }
+            ACTION_PAUSE -> serviceScope.launch { loungeClient.pause() }
+            ACTION_DISCONNECT -> {
+                disconnectCast()
+                return START_NOT_STICKY
+            }
+            else -> MediaButtonReceiver.handleIntent(mediaSession, intent)
+        }
+        return START_STICKY
+    }
+
+    /**
+     * 알림창 및 Wear OS 미디어 컨트롤러와 통신하는 MediaSession 초기화
+     */
+    private fun initMediaSession() {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        mediaSession = MediaSessionCompat(this, "YtChromecasterSession").apply {
+            setSessionActivity(openAppIntent)
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() {
+                    serviceScope.launch { loungeClient.play() }
+                }
+
+                override fun onPause() {
+                    serviceScope.launch { loungeClient.pause() }
+                }
+
+                override fun onStop() {
+                    disconnectCast()
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    serviceScope.launch { loungeClient.seekTo(pos / 1000f) }
+                }
+            })
+            isActive = true
+        }
+    }
+
+    /**
+     * YouTubeLoungeClient의 실시간 재생 상태를 감지하여 알림창 & Wear OS UI를 동기화
+     */
+    private fun observeLoungeState() {
+        stateObserverJob?.cancel()
+        stateObserverJob = serviceScope.launch {
+            loungeClient.playbackState.collect { state ->
+                if (!state.isConnected && _connectedDevice.value != null) {
+                    _connectedDevice.value = null
+                    mediaSession.isActive = false
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    return@collect
+                }
+
+                if (state.isConnected && _connectedDevice.value != null) {
+                    mediaSession.isActive = true
+                    updateMediaSessionState(state)
+                    updateNotification(state.isPlaying)
+                }
+            }
+        }
+    }
+
+    /**
+     * 선택한 TV 기기에 공식 YouTube 리시버(233637DE)를 실행하고 세션을 연결합니다.
+     */
+    suspend fun connectToDevice(device: DialDevice): Boolean {
+        val screenId = dialDiscovery.launchYouTubeAndGetScreenId(device) ?: return false
+        val connected = loungeClient.connect(screenId)
+        if (connected) {
+            _connectedDevice.value = device
+            mediaSession.isActive = true
+            updateMediaSessionState(loungeClient.playbackState.value)
+            startForeground(NOTIFICATION_ID, buildNotification(isPlaying = loungeClient.playbackState.value.isPlaying))
+        }
+        return connected
+    }
+
+    /**
+     * 연결된 TV에서 특정 YouTube 영상(videoId)을 즉시 재생합니다.
+     */
+    suspend fun castVideo(videoId: String, title: String? = null): Boolean {
+        if (!title.isNullOrBlank()) {
+            currentVideoTitle = title
+        }
+        val success = loungeClient.playVideo(videoId)
+        if (success) {
+            val state = loungeClient.playbackState.value
+            updateMediaSessionState(state)
+            updateNotification(isPlaying = state.isPlaying)
+        }
+        return success
+    }
+
+    /**
+     * 현재 TV 대기열(Queue)에 영상을 추가합니다.
+     */
+    suspend fun queueVideo(videoId: String): Boolean {
+        return loungeClient.queueVideo(videoId)
+    }
+
+    fun disconnectCast() {
+        serviceScope.launch {
+            loungeClient.stopVideo()
+            loungeClient.disconnect()
+        }
+        _connectedDevice.value = null
+        mediaSession.isActive = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    /**
+     * Wear OS 및 잠금화면 진행바(Seekbar)와 재생 상태 동기화
+     */
+    private fun updateMediaSessionState(state: LoungePlaybackState) {
+        val playbackStateCode = if (state.isPlaying) {
+            PlaybackStateCompat.STATE_PLAYING
+        } else {
+            PlaybackStateCompat.STATE_PAUSED
+        }
+
+        val playbackState = PlaybackStateCompat.Builder()
+            .setActions(
+                PlaybackStateCompat.ACTION_PLAY or
+                        PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                        PlaybackStateCompat.ACTION_STOP or
+                        PlaybackStateCompat.ACTION_SEEK_TO
+            )
+            .setState(
+                playbackStateCode,
+                (state.currentTimeSec * 1000).toLong(),
+                if (state.isPlaying) 1.0f else 0.0f
+            )
+            .build()
+
+        mediaSession.setPlaybackState(playbackState)
+
+        val deviceName = _connectedDevice.value?.friendlyName ?: "Chromecast"
+        val metadata = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentVideoTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, currentVideoTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, "$deviceName (YouTube TV)")
+            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, (state.durationSec * 1000).toLong())
+            .build()
+
+        mediaSession.setMetadata(metadata)
+    }
+
+    private fun updateNotification(isPlaying: Boolean) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(isPlaying))
+    }
+
+    private fun buildNotification(isPlaying: Boolean): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val playPauseAction = if (isPlaying) {
+            val pauseIntent = PendingIntent.getService(
+                this,
+                2,
+                Intent(this, CastMediaService::class.java).apply { action = ACTION_PAUSE },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            NotificationCompat.Action(
+                android.R.drawable.ic_media_pause,
+                "일시정지",
+                pauseIntent
+            )
+        } else {
+            val playIntent = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, CastMediaService::class.java).apply { action = ACTION_PLAY },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            NotificationCompat.Action(
+                android.R.drawable.ic_media_play,
+                "재생",
+                playIntent
+            )
+        }
+
+        val disconnectPendingIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, CastMediaService::class.java).apply { action = ACTION_DISCONNECT },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val disconnectAction = NotificationCompat.Action(
+            android.R.drawable.ic_menu_close_clear_cancel,
+            "연결 해제",
+            disconnectPendingIntent
+        )
+
+        val deviceName = _connectedDevice.value?.friendlyName ?: "Chromecast"
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle(currentVideoTitle)
+            .setContentText("$deviceName 에서 재생 중")
+            .setContentIntent(openAppIntent)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .addAction(playPauseAction)
+            .addAction(disconnectAction)
+            .setStyle(
+                MediaStyle()
+                    .setMediaSession(mediaSession.sessionToken)
+                    .setShowActionsInCompactView(0, 1)
+            )
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "YouTube 캐스트 제어",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "TV 캐스팅 재생 상태 및 원격 제어 알림"
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stateObserverJob?.cancel()
+        loungeClient.disconnect()
+        mediaSession.release()
+        serviceScope.cancel()
+    }
+}
+
+
+[CastV2Launcher.kt]
+package com.greatdaev.ytchromecaster
+
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Google Cast v2 (TLS over TCP 8009) 프로토콜로 공식 YouTube 리시버(233637DE)를 실행하고
+ * YouTube Lounge 페어링용 screenId를 획득하는 경량 클라이언트.
+ */
+object CastV2Launcher {
+
+    private const val TAG = "CastV2Launcher"
+    private const val CAST_PORT = 8009
+    private const val YOUTUBE_APP_ID = "233637DE"
+
+    private const val NS_CONNECTION = "urn:x-cast:com.google.cast.tp.connection"
+    private const val NS_HEARTBEAT = "urn:x-cast:com.google.cast.tp.heartbeat"
+    private const val NS_RECEIVER = "urn:x-cast:com.google.cast.receiver"
+    private const val NS_YOUTUBE_MDX = "urn:x-cast:com.google.youtube.mdx"
+
+    private data class CastMsg(
+        val sourceId: String,
+        val destinationId: String,
+        val namespace: String,
+        val payloadUtf8: String
+    )
+
+    suspend fun launchYouTubeAndGetScreenId(host: String, port: Int = CAST_PORT): String? =
+        withContext(Dispatchers.IO) {
+            var sslSocket: SSLSocket? = null
+            try {
+                val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                })
+                val sslContext = SSLContext.getInstance("TLS").apply {
+                    init(null, trustAll, SecureRandom())
+                }
+
+                sslSocket = (sslContext.socketFactory.createSocket() as SSLSocket).apply {
+                    connect(InetSocketAddress(host, port), 5000)
+                    soTimeout = 1500
+                    startHandshake()
+                }
+
+                val input = DataInputStream(sslSocket.inputStream)
+                val output = DataOutputStream(sslSocket.outputStream)
+
+                // 1. 기본 리시버(receiver-0) 연결
+                sendMessage(output, "sender-0", "receiver-0", NS_CONNECTION, """{"type":"CONNECT"}""")
+                sendMessage(output, "sender-0", "receiver-0", NS_RECEIVER, """{"type":"GET_STATUS","requestId":1}""")
+
+                var transportId: String? = null
+                var launchSent = false
+                val deadline = System.currentTimeMillis() + 12_000
+
+                while (System.currentTimeMillis() < deadline && transportId == null) {
+                    val msg = readMessageOrNull(input, output) ?: continue
+                    if (msg.namespace == NS_RECEIVER) {
+                        val json = JSONObject(msg.payloadUtf8)
+                        if (json.optString("type") == "RECEIVER_STATUS") {
+                            transportId = findYouTubeTransportId(json)
+                            if (transportId == null && !launchSent) {
+                                launchSent = true
+                                Log.d(TAG, "YouTube($YOUTUBE_APP_ID) LAUNCH 요청 전송 -> $host")
+                                sendMessage(
+                                    output,
+                                    "sender-0",
+                                    "receiver-0",
+                                    NS_RECEIVER,
+                                    """{"type":"LAUNCH","appId":"$YOUTUBE_APP_ID","requestId":2}"""
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val ytTransportId = transportId ?: run {
+                    Log.w(TAG, "YouTube transportId 획득 실패 ($host)")
+                    return@withContext null
+                }
+
+                Log.d(TAG, "YouTube 리시버 연결됨: transportId=$ytTransportId")
+
+                // 2. YouTube 앱 채널에 연결 후 MDX screenId 조회
+                sendMessage(output, "sender-0", ytTransportId, NS_CONNECTION, """{"type":"CONNECT"}""")
+
+                val mdxDeadline = System.currentTimeMillis() + 8_000
+                var lastQueryAt = 0L
+
+                while (System.currentTimeMillis() < mdxDeadline) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastQueryAt >= 700L) {
+                        lastQueryAt = now
+                        sendMessage(
+                            output,
+                            "sender-0",
+                            ytTransportId,
+                            NS_YOUTUBE_MDX,
+                            """{"type":"getMdxSessionStatus"}"""
+                        )
+                    }
+
+                    val msg = readMessageOrNull(input, output) ?: continue
+                    if (msg.namespace == NS_YOUTUBE_MDX) {
+                        val json = JSONObject(msg.payloadUtf8)
+                        if (json.optString("type") == "mdxSessionStatus") {
+                            val screenId = json.optJSONObject("data")?.optString("screenId")
+                            if (!screenId.isNullOrBlank()) {
+                                Log.d(TAG, "MDX screenId 획득 성공: $screenId")
+                                return@withContext screenId
+                            }
+                        }
+                    }
+                }
+
+                Log.w(TAG, "MDX screenId 타임아웃 ($host)")
+                null
+            } catch (e: Exception) {
+                Log.e(TAG, "Cast v2 연결 오류 ($host:$port)", e)
+                null
+            } finally {
+                try {
+                    sslSocket?.close()
+                } catch (_: Exception) {}
+            }
+        }
+
+    private fun findYouTubeTransportId(receiverStatus: JSONObject): String? {
+        val apps = receiverStatus.optJSONObject("status")?.optJSONArray("applications") ?: return null
+        for (i in 0 until apps.length()) {
+            val app = apps.optJSONObject(i) ?: continue
+            if (app.optString("appId") == YOUTUBE_APP_ID) {
+                val tid = app.optString("transportId")
+                if (tid.isNotBlank()) return tid
+            }
+        }
+        return null
+    }
+
+    private fun readMessageOrNull(input: DataInputStream, output: DataOutputStream): CastMsg? {
+        return try {
+            val length = input.readInt()
+            if (length <= 0 || length > 1024 * 1024) return null
+            val payload = ByteArray(length)
+            input.readFully(payload)
+            val msg = decodeCastMessage(payload) ?: return null
+            if (msg.namespace == NS_HEARTBEAT && msg.payloadUtf8.contains("\"PING\"")) {
+                sendMessage(output, msg.destinationId, msg.sourceId, NS_HEARTBEAT, """{"type":"PONG"}""")
+            }
+            msg
+        } catch (_: SocketTimeoutException) {
+            null
+        } catch (_: EOFException) {
+            null
+        }
+    }
+
+    private fun sendMessage(
+        output: DataOutputStream,
+        sourceId: String,
+        destinationId: String,
+        namespace: String,
+        payloadUtf8: String
+    ) {
+        val encoded = encodeCastMessage(sourceId, destinationId, namespace, payloadUtf8)
+        output.writeInt(encoded.size)
+        output.write(encoded)
+        output.flush()
+    }
+
+    /**
+     * CastMessage Protobuf 인코딩
+     * 1: protocol_version (varint = 0)
+     * 2: source_id (string)
+     * 3: destination_id (string)
+     * 4: namespace (string)
+     * 5: payload_type (varint = 0, STRING)
+     * 6: payload_utf8 (string)
+     */
+    private fun encodeCastMessage(
+        sourceId: String,
+        destinationId: String,
+        namespace: String,
+        payloadUtf8: String
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        writeVarintField(out, 1, 0)
+        writeStringField(out, 2, sourceId)
+        writeStringField(out, 3, destinationId)
+        writeStringField(out, 4, namespace)
+        writeVarintField(out, 5, 0)
+        writeStringField(out, 6, payloadUtf8)
+        return out.toByteArray()
+    }
+
+    private fun decodeCastMessage(bytes: ByteArray): CastMsg? {
+        var pos = 0
+        var sourceId = ""
+        var destinationId = ""
+        var namespace = ""
+        var payloadUtf8 = ""
+
+        while (pos < bytes.size) {
+            val (tag, nextPos) = readVarint(bytes, pos) ?: return null
+            pos = nextPos
+            val fieldNumber = tag ushr 3
+            val wireType = tag and 0x07
+
+            when (wireType) {
+                0 -> {
+                    val (_, afterVal) = readVarint(bytes, pos) ?: return null
+                    pos = afterVal
+                }
+                2 -> {
+                    val (len, afterLen) = readVarint(bytes, pos) ?: return null
+                    pos = afterLen
+                    if (len < 0 || pos + len > bytes.size) return null
+                    val str = String(bytes, pos, len, Charsets.UTF_8)
+                    pos += len
+                    when (fieldNumber) {
+                        2 -> sourceId = str
+                        3 -> destinationId = str
+                        4 -> namespace = str
+                        6 -> payloadUtf8 = str
+                    }
+                }
+                else -> return null
+            }
+        }
+        return CastMsg(sourceId, destinationId, namespace, payloadUtf8)
+    }
+
+    private fun writeVarintField(out: ByteArrayOutputStream, fieldNumber: Int, value: Int) {
+        writeRawVarint(out, (fieldNumber shl 3) or 0)
+        writeRawVarint(out, value)
+    }
+
+    private fun writeStringField(out: ByteArrayOutputStream, fieldNumber: Int, value: String) {
+        val utf8 = value.toByteArray(Charsets.UTF_8)
+        writeRawVarint(out, (fieldNumber shl 3) or 2)
+        writeRawVarint(out, utf8.size)
+        out.write(utf8)
+    }
+
+    private fun writeRawVarint(out: ByteArrayOutputStream, v: Int) {
+        var value = v
+        while ((value and 0x7F.inv()) != 0) {
+            out.write((value and 0x7F) or 0x80)
+            value = value ushr 7
+        }
+        out.write(value)
+    }
+
+    private fun readVarint(bytes: ByteArray, start: Int): Pair<Int, Int>? {
+        var pos = start
+        var result = 0
+        var shift = 0
+        while (pos < bytes.size && shift < 32) {
+            val b = bytes[pos++].toInt() and 0xFF
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) return result to pos
+            shift += 7
+        }
+        return null
+    }
+}
+
+
+[DialDiscovery.kt]
+package com.greatdaev.ytchromecaster
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.StringReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+data class DialDevice(
+    val friendlyName: String,
+    val applicationUrl: String, // 예: http://192.168.1.50:8008/apps/
+    val locationUrl: String
+)
+
+class DialDiscovery(private val context: Context) {
+
+    companion object {
+        private const val TAG = "DialDiscovery"
+        private const val GOOGLE_CAST_SERVICE_TYPE = "_googlecast._tcp."
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * 1단계: 로컬 네트워크에서 mDNS(_googlecast._tcp.)와 SSDP(DIAL)를 병렬로 탐색합니다.
+     */
+    suspend fun discoverDevices(timeoutMs: Int = 3000): List<DialDevice> = coroutineScope {
+        val mdnsDeferred = async { discoverViaMdns(timeoutMs) }
+        val ssdpDeferred = async { discoverViaSsdp(timeoutMs) }
+
+        val combined = LinkedHashMap<String, DialDevice>()
+        for (device in mdnsDeferred.await() + ssdpDeferred.await()) {
+            combined.putIfAbsent(device.applicationUrl, device)
+        }
+        combined.values.toList()
+    }
+
+    private suspend fun discoverViaMdns(timeoutMs: Int): List<DialDevice> = withContext(Dispatchers.IO) {
+        val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+        val discovered = ConcurrentHashMap<String, DialDevice>()
+        val executor = Dispatchers.IO.asExecutor()
+        val registeredCallbacks = mutableListOf<NsdManager.ServiceInfoCallback>()
+
+        val discoveryListener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) {
+                Log.d(TAG, "mDNS 탐색 시작: $regType")
+            }
+
+            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                val callback = object : NsdManager.ServiceInfoCallback {
+                    override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                        Log.w(TAG, "mDNS ServiceInfoCallback 등록 실패: $errorCode")
+                    }
+
+                    override fun onServiceUpdated(info: NsdServiceInfo) {
+                        val ipv4 = info.hostAddresses
+                            .firstOrNull { it is Inet4Address }
+                            ?.hostAddress
+                            ?: info.hostAddresses.firstOrNull()?.hostAddress
+                            ?: return
+
+                        val friendlyName = info.attributes["fn"]
+                            ?.let { String(it, Charsets.UTF_8) }
+                            ?.takeIf { it.isNotBlank() }
+                            ?: info.serviceName
+
+                        val appUrl = "http://$ipv4:8008/apps/"
+                        val device = DialDevice(
+                            friendlyName = friendlyName,
+                            applicationUrl = appUrl,
+                            locationUrl = "mdns://$ipv4:8008"
+                        )
+                        if (discovered.putIfAbsent(appUrl, device) == null) {
+                            Log.d(TAG, "mDNS 기기 발견: $friendlyName ($appUrl)")
+                        }
+                    }
+
+                    override fun onServiceLost() {}
+                    override fun onServiceInfoCallbackUnregistered() {}
+                }
+
+                synchronized(registeredCallbacks) {
+                    registeredCallbacks.add(callback)
+                }
+                try {
+                    nsdManager.registerServiceInfoCallback(serviceInfo, executor, callback)
+                } catch (e: Exception) {
+                    Log.w(TAG, "mDNS registerServiceInfoCallback 실패", e)
+                }
+            }
+
+            override fun onServiceLost(serviceInfo: NsdServiceInfo) {}
+            override fun onDiscoveryStopped(serviceType: String) {}
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                Log.e(TAG, "mDNS 탐색 시작 실패: $errorCode")
+            }
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+        }
+
+        try {
+            nsdManager.discoverServices(GOOGLE_CAST_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
+            delay(timeoutMs.toLong())
+        } catch (e: Exception) {
+            Log.e(TAG, "mDNS 탐색 중 오류", e)
+        } finally {
+            try {
+                nsdManager.stopServiceDiscovery(discoveryListener)
+            } catch (_: Exception) {}
+            synchronized(registeredCallbacks) {
+                registeredCallbacks.forEach { cb ->
+                    try {
+                        nsdManager.unregisterServiceInfoCallback(cb)
+                    } catch (_: Exception) {}
+                }
+                registeredCallbacks.clear()
+            }
+        }
+
+        discovered.values.toList()
+    }
+
+    private suspend fun discoverViaSsdp(timeoutMs: Int): List<DialDevice> = withContext(Dispatchers.IO) {
+        val discoveredLocations = mutableSetOf<String>()
+        val devices = mutableListOf<DialDevice>()
+
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val multicastLock = wifiManager.createMulticastLock("ytchromecaster_ssdp").apply {
+            setReferenceCounted(true)
+            acquire()
+        }
+
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val wifiNetwork = connectivityManager.allNetworks.firstOrNull { network ->
+            val caps = connectivityManager.getNetworkCapabilities(network)
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+
+        var socket: DatagramSocket? = null
+        try {
+            socket = DatagramSocket(null).apply {
+                reuseAddress = true
+                broadcast = true
+                soTimeout = 1000
+                bind(InetSocketAddress(0))
+            }
+
+            wifiNetwork?.bindSocket(socket)
+
+            val mSearchRequest = buildString {
+                append("M-SEARCH * HTTP/1.1\r\n")
+                append("HOST: 239.255.255.250:1900\r\n")
+                append("MAN: \"ssdp:discover\"\r\n")
+                append("MX: 2\r\n")
+                append("ST: urn:dial-multiscreen-org:service:dial:1\r\n")
+                append("\r\n")
+            }.toByteArray(Charsets.UTF_8)
+
+            val multicastAddress = InetAddress.getByName("239.255.255.250")
+            val sendPacket = DatagramPacket(mSearchRequest, mSearchRequest.size, multicastAddress, 1900)
+
+            socket.send(sendPacket)
+            delay(200)
+            socket.send(sendPacket)
+
+            val startTime = System.currentTimeMillis()
+            val receiveBuffer = ByteArray(2048)
+
+            while (System.currentTimeMillis() - startTime < timeoutMs) {
+                try {
+                    val receivePacket = DatagramPacket(receiveBuffer, receiveBuffer.size)
+                    socket.receive(receivePacket)
+                    val responseText = String(receivePacket.data, 0, receivePacket.length, Charsets.UTF_8)
+
+                    val location = parseHeader(responseText, "LOCATION")
+                    if (!location.isNullOrBlank() && discoveredLocations.add(location)) {
+                        fetchDeviceInfo(location)?.let {
+                            Log.d(TAG, "SSDP 기기 발견: ${it.friendlyName} (${it.applicationUrl})")
+                            devices.add(it)
+                        }
+                    }
+                } catch (_: SocketTimeoutException) {
+                    // 타임아웃 내 계속 수신 대기
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "SSDP 탐색 중 오류", e)
+        } finally {
+            socket?.close()
+            if (multicastLock.isHeld) {
+                multicastLock.release()
+            }
+        }
+
+        devices
+    }
+
+    /**
+     * SSDP 응답의 LOCATION XML에서 기기 이름(friendlyName)과 Application-URL을 추출합니다.
+     */
+    private fun fetchDeviceInfo(locationUrl: String): DialDevice? {
+        return try {
+            val request = Request.Builder().url(locationUrl).get().build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val appUrl = response.header("Application-URL") ?: return null
+                val normalizedAppUrl = if (appUrl.endsWith("/")) appUrl else "$appUrl/"
+                val xmlBody = response.body?.string() ?: ""
+                val friendlyName = parseXmlTag(xmlBody, "friendlyName") ?: "Chromecast / TV"
+
+                DialDevice(
+                    friendlyName = friendlyName,
+                    applicationUrl = normalizedAppUrl,
+                    locationUrl = locationUrl
+                )
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 2단계: 선택된 기기의 공식 YouTube 리시버(233637DE)를 실행하고 페어링용 screenId를 반환합니다.
+     * - mDNS로 찾은 Cast 기기는 8009 포트 Cast v2를 우선 시도하고, 실패 시 8008 DIAL로 폴백합니다.
+     * - SSDP로 찾은 DIAL 기기는 8008 DIAL을 우선 시도하고, 실패 시 8009 Cast v2로 폴백합니다.
+     */
+    suspend fun launchYouTubeAndGetScreenId(device: DialDevice): String? = withContext(Dispatchers.IO) {
+        val host = extractHost(device.applicationUrl)
+        val isMdnsDevice = device.locationUrl.startsWith("mdns://")
+
+        if (isMdnsDevice && !host.isNullOrBlank()) {
+            CastV2Launcher.launchYouTubeAndGetScreenId(host)?.let { return@withContext it }
+            return@withContext launchViaDialHttp(device.applicationUrl)
+        }
+
+        launchViaDialHttp(device.applicationUrl)?.let { return@withContext it }
+        if (!host.isNullOrBlank()) {
+            return@withContext CastV2Launcher.launchYouTubeAndGetScreenId(host)
+        }
+        null
+    }
+
+    private suspend fun launchViaDialHttp(applicationUrl: String): String? {
+        val youtubeDialUrl = "${applicationUrl}YouTube"
+
+        // 1. 먼저 현재 YouTube 앱이 실행 중인지 상태 및 screenId 확인
+        var screenId = checkYouTubeStatus(youtubeDialUrl)
+        if (!screenId.isNullOrBlank()) {
+            return screenId
+        }
+
+        // 2. 실행 중이 아니라면 DIAL POST 요청으로 TV에 공식 YouTube 앱(233637DE) 실행 명령 전송
+        try {
+            val emptyBody = "".toRequestBody("text/plain; charset=utf-8".toMediaType())
+            val launchRequest = Request.Builder()
+                .url(youtubeDialUrl)
+                .post(emptyBody)
+                .build()
+
+            client.newCall(launchRequest).execute().use { response ->
+                if (!response.isSuccessful) return null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "DIAL YouTube 실행 요청 실패", e)
+            return null
+        }
+
+        // 3. TV 화면에 YouTube 리시버가 부팅되고 screenId가 발급될 때까지 최대 8초간 폴링
+        repeat(8) {
+            delay(1000)
+            screenId = checkYouTubeStatus(youtubeDialUrl)
+            if (!screenId.isNullOrBlank()) {
+                return screenId
+            }
+        }
+
+        return null
+    }
+
+    private fun extractHost(url: String): String? {
+        return try {
+            java.net.URI(url).host
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun checkYouTubeStatus(youtubeDialUrl: String): String? {
+        return try {
+            val request = Request.Builder().url(youtubeDialUrl).get().build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val xml = response.body?.string() ?: return null
+                val state = parseXmlTag(xml, "state")
+                if (state == "running") {
+                    parseXmlTag(xml, "screenId")
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun parseHeader(rawResponse: String, headerName: String): String? {
+        return rawResponse.lines()
+            .firstOrNull { it.startsWith("$headerName:", ignoreCase = true) }
+            ?.substringAfter(":")
+            ?.trim()
+    }
+
+    private fun parseXmlTag(xml: String, targetTag: String): String? {
+        return try {
+            val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+            val parser = factory.newPullParser().apply { setInput(StringReader(xml)) }
+            var eventType = parser.eventType
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                if (eventType == XmlPullParser.START_TAG && parser.name.equals(targetTag, ignoreCase = true)) {
+                    return parser.nextText().trim()
+                }
+                eventType = parser.next()
+            }
+            null
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
+
+
+[MainActivity.kt]
+package com.greatdaev.ytchromecaster
+
+import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.view.inputmethod.EditorInfo
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import com.greatdaev.ytchromecaster.databinding.ActivityMainBinding
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var adapter: VideoAdapter
+
+    private var castService: CastMediaService? = null
+    private var isServiceBound = false
+    private var pendingVideo: VideoItem? = null
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val binder = service as CastMediaService.LocalBinder
+            castService = binder.getService()
+            isServiceBound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            castService = null
+            isServiceBound = false
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        val permissions = buildList {
+            if (Build.VERSION.SDK_INT >= 37) {
+                add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (permissions.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, permissions.toTypedArray(), 100)
+        }
+
+        // 백그라운드 캐스트 제어 서비스 바인딩
+        val serviceIntent = Intent(this, CastMediaService::class.java)
+        bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+
+        adapter = VideoAdapter { selectedVideo ->
+            handleVideoClick(selectedVideo)
+        }
+        binding.recyclerView.layoutManager = LinearLayoutManager(this)
+        binding.recyclerView.adapter = adapter
+
+        binding.btnSearch.setOnClickListener {
+            val query = binding.etSearch.text.toString().trim()
+            if (query.isNotEmpty()) searchYouTube(query)
+        }
+
+        binding.etSearch.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                binding.btnSearch.performClick()
+                true
+            } else false
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (isServiceBound) {
+            unbindService(serviceConnection)
+            isServiceBound = false
+        }
+    }
+
+    private fun searchYouTube(query: String) {
+        binding.btnSearch.isEnabled = false
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                val youtubeService = ServiceList.YouTube
+                val searchExtractor = youtubeService.getSearchExtractor(query)
+                searchExtractor.fetchPage()
+
+                val results = searchExtractor.initialPage.items
+                    .filterIsInstance<StreamInfoItem>()
+                    .map { item ->
+                        val videoId = extractVideoId(item.url)
+                        val thumb = item.thumbnails.maxByOrNull { it.width }?.url
+                            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                        VideoItem(
+                            videoId = videoId,
+                            title = item.name,
+                            uploader = item.uploaderName ?: "",
+                            thumbnailUrl = thumb
+                        )
+                    }
+
+                withContext(Dispatchers.Main) {
+                    adapter.submitList(results)
+                    binding.btnSearch.isEnabled = true
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    binding.btnSearch.isEnabled = true
+                    Toast.makeText(this@MainActivity, "검색 오류: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun extractVideoId(url: String): String {
+        return url.substringAfter("v=").substringBefore("&")
+    }
+
+    private fun handleVideoClick(video: VideoItem) {
+        val service = castService ?: return
+        val connectedDevice = service.connectedDevice.value
+
+        if (connectedDevice != null && service.loungeClient.playbackState.value.isConnected) {
+            // 이미 TV와 연결된 상태라면 즉시 영상 재생 명령 전송
+            castVideoToDevice(service, video)
+        } else {
+            // 연결된 기기가 없으면 대기 영상으로 저장 후 주변 크롬캐스트 탐색 다이얼로그 표시
+            pendingVideo = video
+            discoverAndShowDevicePicker(service)
+        }
+    }
+
+    /**
+     * SSDP로 로컬 네트워크의 크롬캐스트/스마트 TV를 찾아 선택 다이얼로그를 띄웁니다.
+     */
+    private fun discoverAndShowDevicePicker(service: CastMediaService) {
+        Toast.makeText(this, "주변 TV / 크롬캐스트 검색 중...", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            val devices = service.dialDiscovery.discoverDevices(timeoutMs = 3000)
+
+            if (devices.isEmpty()) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "연결 가능한 기기를 찾지 못했습니다. 같은 Wi-Fi인지 확인해 주세요.",
+                    Toast.LENGTH_LONG
+                ).show()
+                return@launch
+            }
+
+            val deviceNames = devices.map { it.friendlyName }.toTypedArray()
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("캐스팅할 기기 선택")
+                .setItems(deviceNames) { _, which ->
+                    val selectedDevice = devices[which]
+                    connectAndPlayPendingVideo(service, selectedDevice)
+                }
+                .setNegativeButton("취소") { _, _ ->
+                    pendingVideo = null
+                }
+                .show()
+        }
+    }
+
+    /**
+     * 선택한 기기에 공식 YouTube 리시버(233637DE)를 실행하고 대기 중이던 영상을 재생합니다.
+     */
+    private fun connectAndPlayPendingVideo(service: CastMediaService, device: DialDevice) {
+        Toast.makeText(this, "${device.friendlyName} 연결 및 YouTube 실행 중...", Toast.LENGTH_SHORT).show()
+
+        lifecycleScope.launch {
+            val connected = service.connectToDevice(device)
+            if (connected) {
+                // 연결 성공 후 startForegroundService 호출 (실패 시 startForeground 미호출 ANR 방지)
+                val serviceIntent = Intent(this@MainActivity, CastMediaService::class.java)
+                ContextCompat.startForegroundService(this@MainActivity, serviceIntent)
+
+                Toast.makeText(this@MainActivity, "${device.friendlyName} 연결 완료", Toast.LENGTH_SHORT).show()
+                pendingVideo?.let { video ->
+                    castVideoToDevice(service, video)
+                    pendingVideo = null
+                }
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    "TV에서 YouTube 앱을 실행하거나 페어링하는 데 실패했습니다.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun castVideoToDevice(service: CastMediaService, video: VideoItem) {
+        lifecycleScope.launch {
+            val success = service.castVideo(video.videoId, video.title)
+            if (success) {
+                Toast.makeText(this@MainActivity, "전송 완료: ${video.title}", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this@MainActivity, "영상 재생 명령 전송 실패", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
+
+[Color.kt]
+package com.greatdaev.ytchromecaster.ui.theme
+
+import androidx.compose.ui.graphics.Color
+
+val Purple80 = Color(0xFFD0BCFF)
+val PurpleGrey80 = Color(0xFFCCC2DC)
+val Pink80 = Color(0xFFEFB8C8)
+
+val Purple40 = Color(0xFF6650a4)
+val PurpleGrey40 = Color(0xFF625b71)
+val Pink40 = Color(0xFF7D5260)
+
+
+[Theme.kt]
+package com.greatdaev.ytchromecaster.ui.theme
+
+import android.app.Activity
+import android.os.Build
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.platform.LocalContext
+
+private val DarkColorScheme = darkColorScheme(
+    primary = Purple80,
+    secondary = PurpleGrey80,
+    tertiary = Pink80
+)
+
+private val LightColorScheme = lightColorScheme(
+    primary = Purple40,
+    secondary = PurpleGrey40,
+    tertiary = Pink40
+
+    /* Other default colors to override
+    background = Color(0xFFFFFBFE),
+    surface = Color(0xFFFFFBFE),
+    onPrimary = Color.White,
+    onSecondary = Color.White,
+    onTertiary = Color.White,
+    onBackground = Color(0xFF1C1B1F),
+    onSurface = Color(0xFF1C1B1F),
+    */
+)
+
+@Composable
+fun YTChromecasterTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    // Dynamic color is available on Android 12+
+    dynamicColor: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            val context = LocalContext.current
+            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+
+        darkTheme -> DarkColorScheme
+        else -> LightColorScheme
+    }
+
+    MaterialTheme(
+        colorScheme = colorScheme,
+        typography = Typography,
+        content = content
+    )
+}
+
+
+[Type.kt]
+package com.greatdaev.ytchromecaster.ui.theme
+
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
+
+// Set of Material typography styles to start with
+val Typography = Typography(
+    bodyLarge = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Normal,
+        fontSize = 16.sp,
+        lineHeight = 24.sp,
+        letterSpacing = 0.5.sp
+    )
+    /* Other default text styles to override
+    titleLarge = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Normal,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = 0.sp
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.Default,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+        letterSpacing = 0.5.sp
+    )
+    */
+)
+
+
+[VideoAdapter.kt]
+package com.greatdaev.ytchromecaster
+
+import android.view.LayoutInflater
+import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
+import coil.load
+import com.greatdaev.ytchromecaster.databinding.ItemVideoBinding
+
+class VideoAdapter(
+    private val onItemClick: (VideoItem) -> Unit
+) : RecyclerView.Adapter<VideoAdapter.VideoViewHolder>() {
+
+    private val items = mutableListOf<VideoItem>()
+
+    fun submitList(newItems: List<VideoItem>) {
+        items.clear()
+        items.addAll(newItems)
+        notifyDataSetChanged()
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VideoViewHolder {
+        val binding = ItemVideoBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+        return VideoViewHolder(binding)
+    }
+
+    override fun onBindViewHolder(holder: VideoViewHolder, position: Int) {
+        holder.bind(items[position])
+    }
+
+    override fun getItemCount(): Int = items.size
+
+    inner class VideoViewHolder(private val binding: ItemVideoBinding) :
+        RecyclerView.ViewHolder(binding.root) {
+        fun bind(item: VideoItem) {
+            binding.tvTitle.text = item.title
+            binding.tvUploader.text = item.uploader
+            binding.ivThumbnail.load(item.thumbnailUrl) { crossfade(true) }
+            binding.root.setOnClickListener { onItemClick(item) }
+        }
+    }
+}
+
+
+[VideoItem.kt]
+package com.greatdaev.ytchromecaster
+
+data class VideoItem(
+    val videoId: String,
+    val title: String,
+    val uploader: String,
+    val thumbnailUrl: String
+)
+
+
+[YouTubeLoungeClient.kt]
+package com.greatdaev.ytchromecaster
+
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okio.BufferedSource
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+data class LoungePlaybackState(
+    val isConnected: Boolean = false,
+    val videoId: String? = null,
+    val isPlaying: Boolean = false,
+    val currentTimeSec: Float = 0f,
+    val durationSec: Float = 0f
+)
+
+class YouTubeLoungeClient {
+
+    companion object {
+        private const val TAG = "YouTubeLoungeClient"
+        private const val LOUNGE_TOKEN_URL = "https://www.youtube.com/api/lounge/pairing/get_lounge_token_batch"
+        private const val LOUNGE_BIND_URL = "https://www.youtube.com/api/lounge/bc/bind"
+    }
+
+    // 일반 제어 명령용 짧은 타임아웃 클라이언트
+    private val commandClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+
+    // Long-polling(상태 수신 대기)용 긴 타임아웃 클라이언트
+    private val pollingClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pollingJob: Job? = null
+
+    @Volatile private var screenId: String? = null
+    @Volatile private var loungeToken: String? = null
+    @Volatile private var sid: String? = null
+    @Volatile private var gsessionId: String? = null
+    private val ofs = AtomicInteger(0)
+    private val reqCount = AtomicInteger(1)
+
+    private val deviceId = UUID.randomUUID().toString()
+
+    private val _playbackState = MutableStateFlow(LoungePlaybackState())
+    val playbackState: StateFlow<LoungePlaybackState> = _playbackState.asStateFlow()
+
+    /**
+     * 1단계: screenId로 loungeToken을 발급받고, YouTube Lounge 세션을 초기화합니다.
+     */
+    suspend fun connect(screenId: String): Boolean = withContext(Dispatchers.IO) {
+        pollingJob?.cancel()
+        pollingJob = null
+        sid = null
+        gsessionId = null
+        this@YouTubeLoungeClient.screenId = screenId
+
+        val token = fetchLoungeToken(screenId) ?: run {
+            _playbackState.value = LoungePlaybackState(isConnected = false)
+            return@withContext false
+        }
+        this@YouTubeLoungeClient.loungeToken = token
+
+        val sessionInitialized = bindSession(token)
+        if (sessionInitialized) {
+            _playbackState.value = _playbackState.value.copy(isConnected = true)
+            startStatePolling()
+        } else {
+            _playbackState.value = LoungePlaybackState(isConnected = false)
+        }
+        sessionInitialized
+    }
+
+    /**
+     * screenId -> loungeToken 교환
+     */
+    private fun fetchLoungeToken(screenId: String): String? {
+        return try {
+            val formBody = FormBody.Builder()
+                .add("screen_ids", screenId)
+                .build()
+
+            val request = Request.Builder()
+                .url(LOUNGE_TOKEN_URL)
+                .post(formBody)
+                .build()
+
+            commandClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "get_lounge_token_batch 실패: HTTP ${response.code}")
+                    return null
+                }
+                val body = response.body?.string() ?: return null
+                val json = JSONObject(body)
+                val screens = json.optJSONArray("screens") ?: return null
+                if (screens.length() > 0) {
+                    screens.getJSONObject(0).optString("loungeToken").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchLoungeToken 오류", e)
+            null
+        }
+    }
+
+    /**
+     * Lounge 서버와 초기 Bind 세션을 맺어 SID와 gsessionid를 획득합니다.
+     */
+    private fun bindSession(token: String): Boolean {
+        return try {
+            ofs.set(0)
+            reqCount.set(1)
+            val rid = reqCount.getAndIncrement()
+            val url = "$LOUNGE_BIND_URL?device=REMOTE_CONTROL&id=$deviceId&name=ytchromecaster&mdx-version=3&pairing_type=cast&app=web&VER=8&v=2&RID=$rid&CVER=1&zx=${randomZx()}"
+
+            val formBody = FormBody.Builder()
+                .add("count", "0")
+                .build()
+
+            val request = Request.Builder()
+                .url(url)
+                .header("X-YouTube-LoungeId-Token", token)
+                .post(formBody)
+                .build()
+
+            commandClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "bindSession 실패: HTTP ${response.code}")
+                    return false
+                }
+                val rawBody = response.body?.string() ?: return false
+                parseLoungeChunk(rawBody)
+                !sid.isNullOrBlank() && !gsessionId.isNullOrBlank()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "bindSession 오류", e)
+            false
+        }
+    }
+
+    /**
+     * 2단계: TV의 공식 YouTube 리시버(233637DE)에 특정 영상을 즉시 재생시킵니다.
+     */
+    suspend fun playVideo(videoId: String, startSeconds: Float = 0f): Boolean {
+        val ok = sendCommand(
+            command = "setPlaylist",
+            params = mapOf(
+                "videoId" to videoId,
+                "currentTime" to startSeconds.toInt().toString(),
+                "currentIndex" to "0"
+            )
+        )
+        if (ok) {
+            _playbackState.value = _playbackState.value.copy(
+                isConnected = true,
+                videoId = videoId,
+                isPlaying = true,
+                currentTimeSec = startSeconds
+            )
+        }
+        return ok
+    }
+
+    /**
+     * 현재 재생 중인 대기열(Queue)에 영상을 추가합니다.
+     */
+    suspend fun queueVideo(videoId: String): Boolean {
+        return sendCommand(
+            command = "addVideo",
+            params = mapOf("videoId" to videoId)
+        )
+    }
+
+    suspend fun play(): Boolean {
+        val ok = sendCommand("play")
+        if (ok) {
+            _playbackState.value = _playbackState.value.copy(isPlaying = true)
+        }
+        return ok
+    }
+
+    suspend fun pause(): Boolean {
+        val ok = sendCommand("pause")
+        if (ok) {
+            _playbackState.value = _playbackState.value.copy(isPlaying = false)
+        }
+        return ok
+    }
+
+    suspend fun stopVideo(): Boolean = sendCommand("stopVideo")
+
+    suspend fun seekTo(seconds: Float): Boolean {
+        val ok = sendCommand("seekTo", mapOf("newTime" to seconds.toInt().toString()))
+        if (ok) {
+            _playbackState.value = _playbackState.value.copy(currentTimeSec = seconds)
+        }
+        return ok
+    }
+
+    /**
+     * Lounge 서버로 제어 명령(setPlaylist, play, pause 등)을 전송합니다.
+     */
+    private suspend fun sendCommand(
+        command: String,
+        params: Map<String, String> = emptyMap()
+    ): Boolean = withContext(Dispatchers.IO) {
+        val token = loungeToken ?: return@withContext false
+        val currentSid = sid ?: return@withContext false
+        val currentGsession = gsessionId ?: return@withContext false
+
+        try {
+            val rid = reqCount.getAndIncrement()
+            val currentOfs = ofs.getAndIncrement()
+            val url = "$LOUNGE_BIND_URL?device=REMOTE_CONTROL&id=$deviceId&name=ytchromecaster&mdx-version=3&pairing_type=cast&app=web&VER=8&v=2&SID=$currentSid&gsessionid=$currentGsession&RID=$rid&CVER=1&zx=${randomZx()}"
+
+            val formBuilder = FormBody.Builder()
+                .add("count", "1")
+                .add("ofs", currentOfs.toString())
+                .add("req0__sc", command)
+
+            for ((key, value) in params) {
+                formBuilder.add("req0_$key", value)
+            }
+
+            val request = Request.Builder()
+                .url(url)
+                .header("X-YouTube-LoungeId-Token", token)
+                .post(formBuilder.build())
+                .build()
+
+            commandClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    Log.w(TAG, "sendCommand($command) 실패: HTTP ${response.code}")
+                }
+                response.isSuccessful
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "sendCommand($command) 오류", e)
+            false
+        }
+    }
+
+    /**
+     * 3단계: Long-polling 스트림을 줄 단위로 실시간 수신하여 TV의 재생 상태 변경을 즉시 반영합니다.
+     */
+    private fun startStatePolling() {
+        pollingJob?.cancel()
+        pollingJob = scope.launch {
+            while (isActive) {
+                val token = loungeToken ?: break
+                val currentSid = sid ?: break
+                val currentGsession = gsessionId ?: break
+
+                try {
+                    val url = "$LOUNGE_BIND_URL?device=REMOTE_CONTROL&id=$deviceId&name=ytchromecaster&mdx-version=3&pairing_type=cast&app=web&VER=8&v=2&SID=$currentSid&gsessionid=$currentGsession&RID=rpc&CI=0&TYPE=xmlhttp&zx=${randomZx()}"
+
+                    val request = Request.Builder()
+                        .url(url)
+                        .header("X-YouTube-LoungeId-Token", token)
+                        .get()
+                        .build()
+
+                    pollingClient.newCall(request).execute().use { response ->
+                        if (response.isSuccessful) {
+                            val source = response.body?.source()
+                            if (source != null) {
+                                readStreamingEvents(source)
+                            }
+                        } else if (response.code == 400 || response.code == 401) {
+                            Log.w(TAG, "Lounge 세션 만료(HTTP ${response.code}), 재연결 시도")
+                            val savedScreenId = screenId
+                            if (savedScreenId != null) {
+                                connect(savedScreenId)
+                            } else {
+                                disconnect()
+                            }
+                            return@launch
+                        } else {
+                            delay(2000)
+                        }
+                    }
+                } catch (_: Exception) {
+                    delay(1500)
+                }
+            }
+        }
+    }
+
+    /**
+     * Lounge 청크 스트림("<길이>\n<JSON배열>")을 스트림이 닫힐 때까지 실시간으로 파싱합니다.
+     */
+    private fun readStreamingEvents(source: BufferedSource) {
+        val buffer = StringBuilder()
+        while (true) {
+            val line = source.readUtf8Line() ?: break
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+
+            // 숫자만 있는 줄은 청크 바이트 길이 헤더이므로 무시
+            if (buffer.isEmpty() && trimmed.all { it.isDigit() }) {
+                continue
+            }
+
+            buffer.append(line)
+            val candidate = buffer.toString().trim()
+            if (candidate.startsWith("[") && candidate.endsWith("]")) {
+                try {
+                    val outerArray = JSONArray(candidate)
+                    handleEventsArray(outerArray)
+                    buffer.clear()
+                } catch (_: Exception) {
+                    // 여러 줄에 걸친 JSON일 수 있으므로 다음 줄까지 누적
+                }
+            } else if (buffer.length > 65536) {
+                buffer.clear()
+            }
+        }
+    }
+
+    private fun parseLoungeChunk(rawResponse: String) {
+        val lines = rawResponse.lines()
+        val buffer = StringBuilder()
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            if (buffer.isEmpty() && trimmed.all { it.isDigit() }) continue
+            buffer.append(line)
+            val candidate = buffer.toString().trim()
+            if (candidate.startsWith("[") && candidate.endsWith("]")) {
+                try {
+                    handleEventsArray(JSONArray(candidate))
+                    buffer.clear()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun handleEventsArray(outerArray: JSONArray) {
+        for (i in 0 until outerArray.length()) {
+            val entry = outerArray.optJSONArray(i) ?: continue
+            val payload = entry.optJSONArray(1) ?: continue
+            val eventType = payload.optString(0)
+
+            when (eventType) {
+                "c" -> {
+                    sid = payload.optString(1)
+                }
+                "S" -> {
+                    gsessionId = payload.optString(1)
+                }
+                "nowPlaying" -> {
+                    val data = payload.optJSONObject(1) ?: continue
+                    val vid = data.optString("videoId").takeIf { it.isNotBlank() }
+                    val stateCode = data.optString("state")
+                    val currentTime = data.optString("currentTime").toFloatOrNull()
+                        ?: _playbackState.value.currentTimeSec
+                    val duration = data.optString("duration").toFloatOrNull()
+                        ?: _playbackState.value.durationSec
+                    val isPlayingNow = when (stateCode) {
+                        "1", "3" -> true
+                        "2" -> false
+                        else -> _playbackState.value.isPlaying
+                    }
+
+                    _playbackState.value = _playbackState.value.copy(
+                        videoId = vid ?: _playbackState.value.videoId,
+                        isPlaying = isPlayingNow,
+                        currentTimeSec = currentTime,
+                        durationSec = duration
+                    )
+                }
+                "onStateChange" -> {
+                    val data = payload.optJSONObject(1) ?: continue
+                    val stateCode = data.optString("state")
+                    val currentTime = data.optString("currentTime").toFloatOrNull()
+                        ?: _playbackState.value.currentTimeSec
+                    val duration = data.optString("duration").toFloatOrNull()
+                        ?: _playbackState.value.durationSec
+                    val isPlayingNow = when (stateCode) {
+                        "1", "3" -> true
+                        "2" -> false
+                        else -> _playbackState.value.isPlaying
+                    }
+
+                    _playbackState.value = _playbackState.value.copy(
+                        isPlaying = isPlayingNow,
+                        currentTimeSec = currentTime,
+                        durationSec = duration
+                    )
+                }
+                "onScreenDisconnected" -> {
+                    disconnect()
+                }
+            }
+        }
+    }
+
+    fun disconnect() {
+        pollingJob?.cancel()
+        pollingJob = null
+        sid = null
+        gsessionId = null
+        loungeToken = null
+        _playbackState.value = LoungePlaybackState(isConnected = false)
+    }
+
+    private fun randomZx(): String = UUID.randomUUID().toString().replace("-", "").take(12)
+}
